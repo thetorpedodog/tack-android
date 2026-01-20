@@ -28,7 +28,7 @@ android {
 
     defaultConfig {
         applicationId = "xyz.zedler.patrick.tack"
-        minSdk = 23
+        minSdk = 26
         targetSdk = 36
         versionCode = 390 // last number is 0 for app release
         versionName = "6.2.0"

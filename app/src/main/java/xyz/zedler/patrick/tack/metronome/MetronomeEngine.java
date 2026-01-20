@@ -34,6 +34,8 @@ import com.google.auto.value.AutoValue;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -67,6 +69,7 @@ import xyz.zedler.patrick.tack.util.WidgetUtil;
 public class MetronomeEngine {
 
   private static final String TAG = MetronomeEngine.class.getSimpleName();
+  private static final Duration MINUTE = Duration.ofMinutes(1);
 
   private final Context context;
   private final SharedPreferences sharedPrefs;
@@ -85,7 +88,8 @@ public class MetronomeEngine {
   private String beatMode, currentSongId, keepAwake, flashScreen;
   private int currentPartIndex, muteCountDown, songsOrder;
   private int timerBarIndex, timerBeatIndex, timerSubIndex;
-  private long tickIndex, tickIndexPoly, latency, countInStartTime, timerStartTime;
+  private Ticker mainTicker, polyTicker;
+  private long latency, countInStartTime, timerStartTime;
   private long elapsedStartTime, elapsedTime, elapsedPrevious;
   private float timerProgress;
   private boolean playing, tempPlaying, isCountingIn, isMuted;
@@ -432,8 +436,6 @@ public class MetronomeEngine {
     }
     resetHandlersIfRequired();
 
-    tickIndex = 0;
-    tickIndexPoly = 0;
     isMuted = false;
     if (config.isMuteActive()) {
       // updateMuteHandler would be too late
@@ -529,14 +531,6 @@ public class MetronomeEngine {
 
       // start-like logic
       resetHandlersIfRequired();
-      int countInTickIndex = config.getCountIn() *
-          config.getBeatsCount() * config.getSubdivisionsCount();
-      if (config.usePolyrhythm()) {
-        countInTickIndex = config.getCountIn() *
-            config.getBeatsCount(); // subdivisions are handled in polyrhythm
-      }
-      tickIndex = config.isCountInActive() ? countInTickIndex : 0;
-      tickIndexPoly = (long) config.getCountIn() * config.getSubdivisionsCount();
       isMuted = false;
       if (config.isMuteActive()) {
         // updateMuteHandler would be too late
@@ -570,6 +564,20 @@ public class MetronomeEngine {
   }
 
   private void startTicks() {
+    final TimeBase timeBase = TimeBase.fromSystemClock();
+    Instant rhythmStart = Instant.now();
+    int mainBPM = config.getTempo() * (config.usePolyrhythm() ? 1 : config.getSubdivisionsCount());
+    Rhythm mainRhythm = Rhythm.create(rhythmStart, mainBPM, MINUTE);
+    mainTicker = Ticker.create(mainRhythm);
+    // To ensure polyrhythms match with the main rhythm, we schedule them
+    // relative to multiples of the main rhythm.
+    // For instance, for a 5-beat polyrhythm over 3 beats at 40 bpm,
+    // we will schedule 200 beats over 3 minutes, which results in
+    // a 5:3 ratio over the base 120 beats over 3 minutes.
+    int polyBeats = config.getTempo() * config.getSubdivisionsCount();
+    Duration polyDuration = MINUTE.multipliedBy(config.getBeatsCount());
+    Rhythm polyRhythm = Rhythm.create(rhythmStart, polyBeats, polyDuration);
+    polyTicker = Ticker.create(polyRhythm);
     Runnable tickRunnablePoly = new Runnable() {
       @Override
       public void run() {
@@ -583,18 +591,13 @@ public class MetronomeEngine {
           muted = random.nextInt(100) < config.getMuteMute();
         }
         Tick tick = Tick.create(
-            tickIndexPoly, 1, subdivisionPoly, tickTypePoly, muted, true
+            polyTicker.index(), 1, subdivisionPoly, tickTypePoly, muted, true
         );
-
-        if (subdivisionPoly < config.getSubdivisionsCount()) {
-          // first poly subdivision handled in main tick runnable to keep poly in sync
-          long barInterval = getInterval() * config.getBeatsCount();
-          tickHandler.postDelayed(this, barInterval / config.getSubdivisionsCount());
-        }
+        Instant next = polyTicker.tick();
+        tickHandler.postAtTime(this, timeBase.toUptimeMillis(next));
 
         performTickPoly(tick);
         audioEngine.playTick(tick);
-        tickIndexPoly++;
       }
     };
     Runnable tickRunnable = new Runnable() {
@@ -604,6 +607,7 @@ public class MetronomeEngine {
           return;
         }
 
+        int tickIndex = mainTicker.index();
         // first calculate muted state
         long beatIndex = config.usePolyrhythm()
             ? tickIndex
@@ -633,20 +637,13 @@ public class MetronomeEngine {
         }
         Tick tick = Tick.create(tickIndex, beat, subdivision, tickType, muted, false);
 
-        long interval = config.usePolyrhythm()
-            ? getInterval()
-            : getInterval() / config.getSubdivisionsCount();
-        tickHandler.postDelayed(this, interval);
-        if (tick.beat() == 1 && config.usePolyrhythm()) {
-          // start polyrhythm subdivisions every new bar
-          tickHandler.post(tickRunnablePoly);
-        }
+        Instant next = mainTicker.tick();
+        tickHandler.postAtTime(this, timeBase.toUptimeMillis(next));
 
         boolean playing = performTick(tick); // don't play next tick if timer finished
         if (playing) {
           Log.i(TAG, "run: hello " + tick);
           audioEngine.playTick(tick);
-          tickIndex++;
         }
       }
     };
@@ -654,6 +651,9 @@ public class MetronomeEngine {
       audioEngine.play();
       // wait for audio engine to be started
       tickHandler.post(tickRunnable);
+      if (config.usePolyrhythm()) {
+        tickHandler.post(tickRunnablePoly);
+      }
     });
   }
 
@@ -779,6 +779,22 @@ public class MetronomeEngine {
     if (config.getTempo() != tempo) {
       config.setTempo(tempo);
       sharedPrefs.edit().putInt(PREF.TEMPO, tempo).apply();
+      if (mainTicker != null) {
+        if (config.usePolyrhythm()) {
+          mainTicker.updateTempo(tempo, MINUTE);
+          // Now the hard part: we have to pivot the polyrhythm beat around
+          // the next time a measure will hit in the main beat.
+          int nextMeasure = (mainTicker.index() + config.getBeatsCount() - 1) / config.getBeatsCount();
+          int mainBeatIdx = nextMeasure * config.getBeatsCount();
+          Instant pivot = mainTicker.beatTime(mainBeatIdx);
+          int polyBeatIdx = nextMeasure * config.getSubdivisionsCount();
+          int polyBeatsPer = tempo * config.getSubdivisionsCount();
+          polyTicker.updateTempo(polyBeatIdx, pivot, polyBeatsPer, MINUTE.multipliedBy(config.getBeatsCount()));
+        } else {
+          int actualTempo = tempo * config.getSubdivisionsCount();
+          mainTicker.updateTempo(actualTempo, MINUTE);
+        }
+      }
       if (isPlaying() && config.isTimerActive() && config.getTimerUnit().equals(UNIT.BARS)) {
         updateTimerHandler(false, true, false);
       }
@@ -1371,6 +1387,7 @@ public class MetronomeEngine {
   }
 
   private boolean performTick(Tick tick) {
+    int tickIndex = mainTicker.index();
     long beatIndex = config.usePolyrhythm() ? tickIndex : tickIndex / config.getSubdivisionsCount();
     long barIndex = beatIndex / config.getBeatsCount();
     long barIndexWithoutCountIn = barIndex - config.getCountIn();
@@ -1523,55 +1540,55 @@ public class MetronomeEngine {
 
   private int getCurrentBeat() {
     if (config.usePolyrhythm()) {
-      return (int) (tickIndex % config.getBeats().length) + 1;
+      return (mainTicker.index() % config.getBeats().length) + 1;
     }
-    return (int) ((tickIndex / config.getSubdivisionsCount()) % config.getBeats().length) + 1;
+    return ((mainTicker.index() / config.getSubdivisionsCount()) % config.getBeats().length) + 1;
   }
 
   private int getCurrentSubdivision() {
     if (config.usePolyrhythm()) {
       return 1;
     }
-    return (int) (tickIndex % config.getSubdivisionsCount()) + 1;
+    return (mainTicker.index() % config.getSubdivisionsCount()) + 1;
   }
 
   private int getCurrentSubdivisionPoly() {
-    return (int) (tickIndexPoly % config.getSubdivisionsCount()) + 1;
+    return (polyTicker.index() % config.getSubdivisionsCount()) + 1;
   }
 
   private String getCurrentTickType() {
     if (config.usePolyrhythm()) {
       String[] beats = config.getBeats();
-      int beatIndex = (int) (tickIndex % beats.length);
+      int beatIndex = (mainTicker.index() % beats.length);
       if (beatIndex == 0 && config.isFirstSubdivisionMuted()) {
         // mute first beat if first subdivision is muted because user expects that with polyrhythm
         return TICK_TYPE.BEAT_SUB_MUTED;
       } else {
-        return beats[(int) (tickIndex % beats.length)];
+        return beats[(mainTicker.index() % beats.length)];
       }
     } else {
       int subdivisionsCount = config.getSubdivisionsCount();
-      if ((tickIndex % subdivisionsCount) == 0) {
+      if ((mainTicker.index() % subdivisionsCount) == 0) {
         if (config.isFirstSubdivisionMuted()) {
           return TICK_TYPE.BEAT_SUB_MUTED;
         } else {
           String[] beats = config.getBeats();
-          return beats[(int) ((tickIndex / subdivisionsCount) % beats.length)];
+          return beats[((mainTicker.index() / subdivisionsCount) % beats.length)];
         }
       } else {
         String[] subdivisions = config.getSubdivisions();
-        return subdivisions[(int) (tickIndex % subdivisionsCount)];
+        return subdivisions[(mainTicker.index() % subdivisionsCount)];
       }
     }
   }
 
   private String getCurrentTickTypePoly() {
     int subdivisionsCount = config.getSubdivisionsCount();
-    if ((tickIndexPoly % subdivisionsCount) == 0) {
+    if ((polyTicker.index() % subdivisionsCount) == 0) {
       return TICK_TYPE.BEAT_SUB_MUTED;
     } else {
       String[] subdivisions = config.getSubdivisions();
-      return subdivisions[(int) (tickIndexPoly % subdivisionsCount)];
+      return subdivisions[(polyTicker.index() % subdivisionsCount)];
     }
   }
 
