@@ -34,8 +34,6 @@ import com.google.auto.value.AutoValue;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
-import java.time.Duration;
-import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -59,6 +57,8 @@ import xyz.zedler.patrick.tack.database.SongDatabase;
 import xyz.zedler.patrick.tack.database.entity.Part;
 import xyz.zedler.patrick.tack.database.entity.Song;
 import xyz.zedler.patrick.tack.database.relations.SongWithParts;
+import xyz.zedler.patrick.tack.metronome.time.Duration;
+import xyz.zedler.patrick.tack.metronome.time.Timestamp;
 import xyz.zedler.patrick.tack.model.MetronomeConfig;
 import xyz.zedler.patrick.tack.util.HapticUtil;
 import xyz.zedler.patrick.tack.util.NotificationUtil;
@@ -69,7 +69,6 @@ import xyz.zedler.patrick.tack.util.WidgetUtil;
 public class MetronomeEngine {
 
   private static final String TAG = MetronomeEngine.class.getSimpleName();
-  private static final Duration MINUTE = Duration.ofMinutes(1);
 
   private final Context context;
   private final SharedPreferences sharedPrefs;
@@ -564,10 +563,9 @@ public class MetronomeEngine {
   }
 
   private void startTicks() {
-    final TimeBase timeBase = TimeBase.fromSystemClock();
-    Instant rhythmStart = Instant.now();
+    Timestamp rhythmStart = Timestamp.now();
     int mainBPM = config.getTempo() * (config.usePolyrhythm() ? 1 : config.getSubdivisionsCount());
-    Rhythm mainRhythm = Rhythm.create(rhythmStart, mainBPM, MINUTE);
+    Rhythm mainRhythm = Rhythm.create(rhythmStart, mainBPM, Duration.MINUTE);
     mainTicker = Ticker.create(mainRhythm);
     // To ensure polyrhythms match with the main rhythm, we schedule them
     // relative to multiples of the main rhythm.
@@ -575,7 +573,7 @@ public class MetronomeEngine {
     // we will schedule 200 beats over 3 minutes, which results in
     // a 5:3 ratio over the base 120 beats over 3 minutes.
     int polyBeats = config.getTempo() * config.getSubdivisionsCount();
-    Duration polyDuration = MINUTE.multipliedBy(config.getBeatsCount());
+    Duration polyDuration = Duration.MINUTE.multipliedBy(config.getBeatsCount());
     Rhythm polyRhythm = Rhythm.create(rhythmStart, polyBeats, polyDuration);
     polyTicker = Ticker.create(polyRhythm);
     Runnable tickRunnablePoly = new Runnable() {
@@ -593,8 +591,8 @@ public class MetronomeEngine {
         Tick tick = Tick.create(
             polyTicker.index(), 1, subdivisionPoly, tickTypePoly, muted, true
         );
-        Instant next = polyTicker.tick();
-        tickHandler.postAtTime(this, timeBase.toUptimeMillis(next));
+        Timestamp next = polyTicker.tick();
+        tickHandler.postAtTime(this, next.uptimeMillis());
 
         performTickPoly(tick);
         audioEngine.playTick(tick);
@@ -637,8 +635,8 @@ public class MetronomeEngine {
         }
         Tick tick = Tick.create(tickIndex, beat, subdivision, tickType, muted, false);
 
-        Instant next = mainTicker.tick();
-        tickHandler.postAtTime(this, timeBase.toUptimeMillis(next));
+        Timestamp next = mainTicker.tick();
+        tickHandler.postAtTime(this, next.uptimeMillis());
 
         boolean playing = performTick(tick); // don't play next tick if timer finished
         if (playing) {
@@ -781,18 +779,18 @@ public class MetronomeEngine {
       sharedPrefs.edit().putInt(PREF.TEMPO, tempo).apply();
       if (mainTicker != null) {
         if (config.usePolyrhythm()) {
-          mainTicker.updateTempo(tempo, MINUTE);
+          mainTicker.updateTempo(tempo, Duration.MINUTE);
           // Now the hard part: we have to pivot the polyrhythm beat around
           // the next time a measure will hit in the main beat.
           int nextMeasure = (mainTicker.index() + config.getBeatsCount() - 1) / config.getBeatsCount();
           int mainBeatIdx = nextMeasure * config.getBeatsCount();
-          Instant pivot = mainTicker.beatTime(mainBeatIdx);
+          Timestamp pivot = mainTicker.beatTime(mainBeatIdx);
           int polyBeatIdx = nextMeasure * config.getSubdivisionsCount();
           int polyBeatsPer = tempo * config.getSubdivisionsCount();
-          polyTicker.updateTempo(polyBeatIdx, pivot, polyBeatsPer, MINUTE.multipliedBy(config.getBeatsCount()));
+          polyTicker.updateTempo(polyBeatIdx, pivot, polyBeatsPer, Duration.MINUTE.multipliedBy(config.getBeatsCount()));
         } else {
           int actualTempo = tempo * config.getSubdivisionsCount();
-          mainTicker.updateTempo(actualTempo, MINUTE);
+          mainTicker.updateTempo(actualTempo, Duration.MINUTE);
         }
       }
       if (isPlaying() && config.isTimerActive() && config.getTimerUnit().equals(UNIT.BARS)) {
